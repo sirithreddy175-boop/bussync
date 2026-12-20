@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bus,
@@ -29,16 +29,86 @@ const busMarkerIcon = L.icon({
   shadowSize: [41, 41],
 });
 
+const MARKER_ANIMATION_MS = 1000;
+
 function MapCenterUpdater({ latitude, longitude }) {
   const map = useMap();
+  const prevCoordsRef = useRef({ latitude: null, longitude: null });
 
   useEffect(() => {
-    if (typeof latitude === 'number' && typeof longitude === 'number') {
-      map.setView([latitude, longitude], map.getZoom(), { animate: true });
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
+      return;
     }
+
+    const prev = prevCoordsRef.current;
+    if (prev.latitude === latitude && prev.longitude === longitude) {
+      return;
+    }
+
+    prevCoordsRef.current = { latitude, longitude };
+    map.panTo([latitude, longitude], { animate: true, duration: 0.8 });
   }, [latitude, longitude, map]);
 
   return null;
+}
+
+function SmoothBusMarker({ latitude, longitude, icon, children }) {
+  const markerRef = useRef(null);
+  const [initialPosition] = useState(() => [latitude, longitude]);
+  const animationFrameRef = useRef(null);
+
+  useEffect(() => {
+    const marker = markerRef.current;
+    if (!marker) return;
+
+    const startLatLng = marker.getLatLng();
+    if (startLatLng.lat === latitude && startLatLng.lng === longitude) {
+      return;
+    }
+
+    if (animationFrameRef.current !== null) {
+      cancelAnimationFrame(animationFrameRef.current);
+    }
+
+    const startTime = performance.now();
+
+    const step = (now) => {
+      const elapsed = now - startTime;
+      const progress = Math.min(elapsed / MARKER_ANIMATION_MS, 1);
+      // Ease-out cubic for natural deceleration
+      const eased = 1 - Math.pow(1 - progress, 3);
+
+      const nextLat = startLatLng.lat + (latitude - startLatLng.lat) * eased;
+      const nextLng = startLatLng.lng + (longitude - startLatLng.lng) * eased;
+
+      marker.setLatLng([nextLat, nextLng]);
+
+      if (progress < 1) {
+        animationFrameRef.current = requestAnimationFrame(step);
+      } else {
+        animationFrameRef.current = null;
+      }
+    };
+
+    animationFrameRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
+      }
+    };
+  }, [latitude, longitude]);
+
+  return (
+    <Marker
+      ref={markerRef}
+      position={initialPosition}
+      icon={icon}
+    >
+      {children}
+    </Marker>
+  );
 }
 
 const PUBLIC_LOCATION_POLL_MS = 15000;
@@ -269,11 +339,10 @@ function TrackingPreview() {
                         latitude={activeLocation.latitude}
                         longitude={activeLocation.longitude}
                       />
-                      <Marker
-                        position={[
-                          activeLocation.latitude,
-                          activeLocation.longitude,
-                        ]}
+                      <SmoothBusMarker
+                        key={activeBus.id}
+                        latitude={activeLocation.latitude}
+                        longitude={activeLocation.longitude}
                         icon={busMarkerIcon}
                       >
                         <Popup>
@@ -283,7 +352,7 @@ function TrackingPreview() {
                           <br />
                           {activeBus.route_name}
                         </Popup>
-                      </Marker>
+                      </SmoothBusMarker>
                     </MapContainer>
                   </div>
                 ) : (
