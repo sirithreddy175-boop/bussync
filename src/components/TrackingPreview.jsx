@@ -129,7 +129,7 @@ function SmoothBusMarker({ latitude, longitude, icon, children }) {
   );
 }
 
-const PUBLIC_LOCATION_POLL_MS = 15000;
+const PUBLIC_LOCATION_POLL_MS = 5000;
 
 function formatTimestamp(isoString) {
   if (!isoString) return 'Not available';
@@ -217,19 +217,30 @@ function TrackingPreview() {
 
     loadTrackingData();
 
-    async function refreshPublicLocations() {
-      const { data, error } = await supabase.rpc('get_public_bus_locations');
-      if (error) {
-        console.error('Failed to refresh public bus locations:', error);
-        return;
-      }
-      if (!isMounted) return;
+    let isRefreshing = false;
 
-      const nextLocationsByBusId = {};
-      for (const loc of data || []) {
-        nextLocationsByBusId[loc.bus_id] = loc;
+    async function refreshPublicLocations() {
+      if (isRefreshing || !isMounted) return;
+      isRefreshing = true;
+
+      try {
+        const { data, error } = await supabase.rpc('get_public_bus_locations');
+        if (error) {
+          console.error('Failed to refresh public bus locations:', error);
+          return;
+        }
+        if (!isMounted) return;
+
+        const nextLocationsByBusId = {};
+        for (const loc of data || []) {
+          nextLocationsByBusId[loc.bus_id] = loc;
+        }
+        setLocationsByBusId(nextLocationsByBusId);
+      } catch (err) {
+        console.error('Network error refreshing public bus locations:', err);
+      } finally {
+        isRefreshing = false;
       }
-      setLocationsByBusId(nextLocationsByBusId);
     }
 
     const pollTimer = setInterval(refreshPublicLocations, PUBLIC_LOCATION_POLL_MS);
@@ -270,7 +281,7 @@ function TrackingPreview() {
           <div className="live-notice" role="status">
             <Radio size={16} aria-hidden="true" />
             <span>
-              <strong>Public Feed:</strong> Updates automatically every 15
+              <strong>Public Feed:</strong> Updates automatically every 5
               seconds.
             </span>
           </div>
