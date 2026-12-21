@@ -231,11 +231,23 @@ function TrackingPreview() {
         }
         if (!isMounted) return;
 
-        const nextLocationsByBusId = {};
-        for (const loc of data || []) {
-          nextLocationsByBusId[loc.bus_id] = loc;
-        }
-        setLocationsByBusId(nextLocationsByBusId);
+        setLocationsByBusId((prev) => {
+          const next = {};
+          for (const loc of data || []) {
+            const existing = prev[loc.bus_id];
+            if (
+              existing?.updated_at &&
+              loc.updated_at &&
+              new Date(loc.updated_at).getTime() <
+                new Date(existing.updated_at).getTime()
+            ) {
+              next[loc.bus_id] = existing;
+            } else {
+              next[loc.bus_id] = loc;
+            }
+          }
+          return next;
+        });
       } catch (err) {
         console.error('Network error refreshing public bus locations:', err);
       } finally {
@@ -243,11 +255,19 @@ function TrackingPreview() {
       }
     }
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshPublicLocations();
+      }
+    };
+
     const pollTimer = setInterval(refreshPublicLocations, PUBLIC_LOCATION_POLL_MS);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       isMounted = false;
       clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 

@@ -41,6 +41,9 @@ function DriverDashboard({ session, onExit, onLogout }) {
   const watchIdRef = useRef(null);
   const lastSentAtRef = useRef(0);
   const isSendingRef = useRef(false);
+  const pendingLocationRef = useRef(null);
+  const pendingTimerRef = useRef(null);
+  const wakeLockRef = useRef(null);
   const isTrackingActiveRef = useRef(false);
   const isStoppingRef = useRef(false);
   const channelRef = useRef(null);
@@ -64,12 +67,46 @@ function DriverDashboard({ session, onExit, onLogout }) {
     }
   }, []);
 
+  const releaseWakeLock = useCallback(() => {
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(async () => {
+    if (
+      typeof navigator !== 'undefined' &&
+      'wakeLock' in navigator &&
+      !wakeLockRef.current
+    ) {
+      try {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+        wakeLockRef.current.addEventListener('release', () => {
+          wakeLockRef.current = null;
+        });
+      } catch {
+        // Wake Lock may be unavailable or denied; continue tracking normally
+      }
+    }
+  }, []);
+
+  const clearPendingBroadcast = useCallback(() => {
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    pendingLocationRef.current = null;
+  }, []);
+
   const clearGpsWatch = useCallback(() => {
+    clearPendingBroadcast();
+    releaseWakeLock();
     if (watchIdRef.current !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
     }
-  }, []);
+  }, [clearPendingBroadcast, releaseWakeLock]);
 
   const fetchActiveTrip = useCallback(async (busId) => {
     const { data, error } = await supabase
@@ -229,72 +266,147 @@ function DriverDashboard({ session, onExit, onLogout }) {
     };
   }, [clearGpsWatch]);
 
-  const broadcastLocation = async ({ latitude, longitude, accuracy, fixTime }) => {
-    const now = Date.now();
-    if (
-      !isTrackingActiveRef.current ||
-      isSendingRef.current ||
-      now - lastSentAtRef.current < BROADCAST_INTERVAL_MS
-    ) {
-      return;
-    }
-
-    isSendingRef.current = true;
-    lastSentAtRef.current = now;
-    setBroadcastState('sending');
-    setBroadcastError('');
-
-    try {
-      const { data, error } = await supabase.functions.invoke(
-        'update-bus-location',
-        {
-          body: { latitude, longitude, accuracy },
-        }
-      );
-
+  const broadcastLocation = useCallback(async (coords) => {
+    const send = async ({ latitude, longitude, accuracy, fixTime }) => {
       if (!isTrackingActiveRef.current) {
         return;
       }
 
-      if (error) {
+      const now = Date.now();
+      const elapsed = now - lastSentAtRef.current;
+
+      if (isSendingRef.current || elapsed < BROADCAST_INTERVAL_MS) {
+        // Queue the newest coordinates so they are not dropped between 4s windows
+        pendingLocationRef.current = { latitude, longitude, accuracy, fixTime };
+        if (pendingTimerRef.current === null) {
+          const delay = Math.max(0, BROADCAST_INTERVAL_MS - elapsed);
+          pendingTimerRef.current = setTimeout(() => {
+            pendingTimerRef.current = null;
+            const queued = pendingLocationRef.current;
+            pendingLocationRef.current = null;
+            if (queued && isTrackingActiveRef.current) {
+              send(queued);
+            }
+          }, delay);
+        }
+        return;
+      }
+
+      isSendingRef.current = true;
+      lastSentAtRef.current = now;
+      setBroadcastState('sending');
+      setBroadcastError('');
+
+      try {
+        const { data, error } = await supabase.functions.invoke(
+          'update-bus-location',
+          {
+            body: { latitude, longitude, accuracy },
+          }
+        );
+
+        if (!isTrackingActiveRef.current) {
+          return;
+        }
+
+        if (error) {
+          setBroadcastState('error');
+          setBroadcastError(
+            error.message || 'Unable to broadcast location to server.'
+          );
+          return;
+        }
+
+        if (data?.error) {
+          setBroadcastState('error');
+          setBroadcastError(data.error);
+          return;
+        }
+
+        const syncedTime = data?.updated_at
+          ? new Date(data.updated_at).toLocaleTimeString()
+          : new Date().toLocaleTimeString();
+
+        setBroadcastState('synced');
+        setLastBroadcastTime(syncedTime);
+
+        postTabMessage({
+          type: 'LOCATION_UPDATE',
+          location: { latitude, longitude, accuracy },
+          lastFixTime: fixTime,
+          lastBroadcastTime: syncedTime,
+        });
+      } catch (err) {
+        if (!isTrackingActiveRef.current) {
+          return;
+        }
         setBroadcastState('error');
         setBroadcastError(
-          error.message || 'Unable to broadcast location to server.'
+          err.message || 'Network error while broadcasting location.'
         );
-        return;
+      } finally {
+        isSendingRef.current = false;
+        if (
+          pendingLocationRef.current &&
+          pendingTimerRef.current === null &&
+          isTrackingActiveRef.current
+        ) {
+          pendingTimerRef.current = setTimeout(() => {
+            pendingTimerRef.current = null;
+            const queued = pendingLocationRef.current;
+            pendingLocationRef.current = null;
+            if (queued && isTrackingActiveRef.current) {
+              send(queued);
+            }
+          }, BROADCAST_INTERVAL_MS);
+        }
       }
+    };
 
-      if (data?.error) {
-        setBroadcastState('error');
-        setBroadcastError(data.error);
-        return;
+    await send(coords);
+  }, [postTabMessage]);
+
+  // Recover wake lock and request a fresh GPS fix when driver returns to foreground
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        isTrackingActiveRef.current &&
+        'geolocation' in navigator
+      ) {
+        requestWakeLock();
+        navigator.geolocation.getCurrentPosition(
+          (position) => {
+            if (!isTrackingActiveRef.current) return;
+            const nextLocation = {
+              latitude: position.coords.latitude,
+              longitude: position.coords.longitude,
+              accuracy: position.coords.accuracy,
+            };
+            const fixTime = new Date(position.timestamp).toLocaleTimeString();
+            setLocation(nextLocation);
+            setLastFixTime(fixTime);
+            setTrackingState('active');
+            setErrorMessage('');
+            broadcastLocation({ ...nextLocation, fixTime });
+          },
+          () => {
+            // Keep watchPosition running if immediate foreground check times out
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 0,
+          }
+        );
       }
+    };
 
-      const syncedTime = data?.updated_at
-        ? new Date(data.updated_at).toLocaleTimeString()
-        : new Date().toLocaleTimeString();
-
-      setBroadcastState('synced');
-      setLastBroadcastTime(syncedTime);
-
-      postTabMessage({
-        type: 'LOCATION_UPDATE',
-        location: { latitude, longitude, accuracy },
-        lastFixTime: fixTime,
-        lastBroadcastTime: syncedTime,
-      });
-    } catch (err) {
-      if (!isTrackingActiveRef.current) {
-        return;
-      }
-      setBroadcastState('error');
-      setBroadcastError(
-        err.message || 'Network error while broadcasting location.'
-      );
-    } finally {
-      isSendingRef.current = false;
-    }
-  };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [broadcastLocation, requestWakeLock]);
 
   const ensureActiveTrip = async () => {
     if (!assignedBus) {
@@ -356,6 +468,8 @@ function DriverDashboard({ session, onExit, onLogout }) {
       trip: tripRecord,
     });
 
+    requestWakeLock();
+
     watchIdRef.current = navigator.geolocation.watchPosition(
       (position) => {
         if (!isTrackingActiveRef.current) return;
@@ -382,19 +496,20 @@ function DriverDashboard({ session, onExit, onLogout }) {
         broadcastLocation({ ...nextLocation, fixTime });
       },
       (error) => {
-        clearGpsWatch();
         if (!isTrackingActiveRef.current) return;
-        isTrackingActiveRef.current = false;
 
         if (error.code === error.PERMISSION_DENIED) {
+          clearGpsWatch();
+          isTrackingActiveRef.current = false;
           setTrackingState('permission-denied');
           setErrorMessage(
             'Location permission was denied. Please allow location access in your browser settings and try again.'
           );
         } else {
-          setTrackingState('gps-error');
-          setErrorMessage(
-            error.message || 'Unable to retrieve GPS location from this device.'
+          // Keep watchPosition alive on transient TIMEOUT / POSITION_UNAVAILABLE
+          setBroadcastState('error');
+          setBroadcastError(
+            error.message || 'Waiting for a fresh GPS fix from this device...'
           );
         }
       },
