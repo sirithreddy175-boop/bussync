@@ -314,6 +314,14 @@ function DriverDashboard({ session, onExit, onLogout }) {
           setBroadcastError(
             error.message || 'Unable to broadcast location to server.'
           );
+          if (!pendingLocationRef.current) {
+            pendingLocationRef.current = {
+              latitude,
+              longitude,
+              accuracy,
+              fixTime,
+            };
+          }
           return;
         }
 
@@ -344,6 +352,14 @@ function DriverDashboard({ session, onExit, onLogout }) {
         setBroadcastError(
           err.message || 'Network error while broadcasting location.'
         );
+        if (!pendingLocationRef.current) {
+          pendingLocationRef.current = {
+            latitude,
+            longitude,
+            accuracy,
+            fixTime,
+          };
+        }
       } finally {
         isSendingRef.current = false;
         if (
@@ -366,7 +382,63 @@ function DriverDashboard({ session, onExit, onLogout }) {
     await send(coords);
   }, [postTabMessage]);
 
-  // Recover wake lock and request a fresh GPS fix when driver returns to foreground
+  const attachGpsWatcher = useCallback(() => {
+    if (!('geolocation' in navigator) || watchIdRef.current !== null) {
+      return;
+    }
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (position) => {
+        if (!isTrackingActiveRef.current) return;
+
+        const nextLocation = {
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+          accuracy: position.coords.accuracy,
+        };
+        const fixTime = new Date(position.timestamp).toLocaleTimeString();
+
+        setLocation(nextLocation);
+        setLastFixTime(fixTime);
+        setTrackingState('active');
+        setIsRemoteWatcher(false);
+        setErrorMessage('');
+
+        postTabMessage({
+          type: 'LOCATION_UPDATE',
+          location: nextLocation,
+          lastFixTime: fixTime,
+        });
+
+        broadcastLocation({ ...nextLocation, fixTime });
+      },
+      (error) => {
+        if (!isTrackingActiveRef.current) return;
+
+        if (error.code === error.PERMISSION_DENIED) {
+          clearGpsWatch();
+          isTrackingActiveRef.current = false;
+          setTrackingState('permission-denied');
+          setErrorMessage(
+            'Location permission was denied. Please allow location access in your browser settings and try again.'
+          );
+        } else {
+          // Keep watchPosition alive on transient TIMEOUT / POSITION_UNAVAILABLE
+          setBroadcastState('error');
+          setBroadcastError(
+            error.message || 'Waiting for a fresh GPS fix from this device...'
+          );
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 0,
+      }
+    );
+  }, [broadcastLocation, clearGpsWatch, postTabMessage]);
+
+  // Recover wake lock, watcher, and fresh GPS fix when driver returns to foreground
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (
@@ -375,6 +447,7 @@ function DriverDashboard({ session, onExit, onLogout }) {
         'geolocation' in navigator
       ) {
         requestWakeLock();
+        attachGpsWatcher();
         navigator.geolocation.getCurrentPosition(
           (position) => {
             if (!isTrackingActiveRef.current) return;
@@ -406,7 +479,7 @@ function DriverDashboard({ session, onExit, onLogout }) {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [broadcastLocation, requestWakeLock]);
+  }, [attachGpsWatcher, broadcastLocation, requestWakeLock]);
 
   const ensureActiveTrip = async () => {
     if (!assignedBus) {
@@ -469,56 +542,7 @@ function DriverDashboard({ session, onExit, onLogout }) {
     });
 
     requestWakeLock();
-
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (position) => {
-        if (!isTrackingActiveRef.current) return;
-
-        const nextLocation = {
-          latitude: position.coords.latitude,
-          longitude: position.coords.longitude,
-          accuracy: position.coords.accuracy,
-        };
-        const fixTime = new Date(position.timestamp).toLocaleTimeString();
-
-        setLocation(nextLocation);
-        setLastFixTime(fixTime);
-        setTrackingState('active');
-        setIsRemoteWatcher(false);
-        setErrorMessage('');
-
-        postTabMessage({
-          type: 'LOCATION_UPDATE',
-          location: nextLocation,
-          lastFixTime: fixTime,
-        });
-
-        broadcastLocation({ ...nextLocation, fixTime });
-      },
-      (error) => {
-        if (!isTrackingActiveRef.current) return;
-
-        if (error.code === error.PERMISSION_DENIED) {
-          clearGpsWatch();
-          isTrackingActiveRef.current = false;
-          setTrackingState('permission-denied');
-          setErrorMessage(
-            'Location permission was denied. Please allow location access in your browser settings and try again.'
-          );
-        } else {
-          // Keep watchPosition alive on transient TIMEOUT / POSITION_UNAVAILABLE
-          setBroadcastState('error');
-          setBroadcastError(
-            error.message || 'Waiting for a fresh GPS fix from this device...'
-          );
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 0,
-      }
-    );
+    attachGpsWatcher();
   };
 
   const handleStopTracking = async () => {
